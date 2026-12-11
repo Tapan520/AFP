@@ -39,6 +39,15 @@
     </style>
 </head>
 <body>
+<!-- Top bar: same Back button + title pattern as the Login screen -->
+<div class="topbar" style="max-width:560px;margin:0 auto">
+    <div class="topbar-left">
+        <button type="button" class="back-btn" id="rb-back" aria-label="Back" onclick="goBack()">&#x2190;</button>
+        <span class="topbar-title">Register as Vet / Shop</span>
+    </div>
+    <div style="width:34px"></div>
+</div>
+
 <div class="rb-wrap">
 <div class="rb-hdr">
     <div class="brand">🐾 All For Pets</div>
@@ -140,7 +149,7 @@
                 </div>
                 <div class="rb-note">
                     We'll create your account and application together. Already have an account?
-                    <a href="/" style="color:#E8670A;font-weight:600">Log in first</a>, then come back here — the form will detect you and skip account creation.
+                    <a href="/" style="color:#E8670A;font-weight:600">Log in first</a>, then come back here - the form will detect you and skip account creation.
                 </div>
             </div>
         </div>
@@ -169,7 +178,7 @@
             <div class="rb-card">
                 <div style="font-weight:700;font-size:15px;margin-bottom:6px">3. Payment</div>
                 <div class="rb-alert info" style="display:block">
-                    🚫 Payment is temporarily disabled. Your application will be submitted directly for Super Admin review — no registration fee is charged right now.
+                    🚫 Payment is temporarily disabled. Your application will be submitted directly for Super Admin review - no registration fee is charged right now.
                 </div>
                 <div class="rb-btns">
                     <button class="btn btn-outline" onclick="gotoStep(2)">← Back</button>
@@ -184,7 +193,7 @@
                 <div style="font-size:44px">✅</div>
                 <div style="font-weight:800;font-size:18px;margin-top:6px">Application submitted!</div>
                 <div class="rb-note" style="margin-top:8px">
-                    We'll review your documents within 2 – 3 working days.
+                    We'll review your documents within 2 - 3 working days.
                     You'll get an email at the address on your account.
                 </div>
                 <a href="/" class="btn btn-primary" style="display:inline-block;margin-top:14px">Back to home →</a>
@@ -261,10 +270,20 @@ let _appId   = null;    // application row id after step 1
             lbl.textContent = "Shop / business name *";
             nameInput.placeholder = "e.g. Happy Tails Pet Store";
         }
-        loadFee();
+        // loadFee() intentionally not called: registration fee is disabled and
+        // /api/platform-fees/resolve requires login (401 for new visitors).
+    };
+
+    // Back button (top bar): step 1 and the "done" step go back to home;
+    // steps 2-3 go back one step in the wizard.
+    let _step = 1;
+    window.goBack = function () {
+        if (_step === 1 || _step === 4) { window.location.href = "/"; }
+        else { gotoStep(_step - 1); }
     };
 
     window.gotoStep = function (n) {
+        _step = n;
         for (let i = 1; i <= 4; i++) {
             document.getElementById(`rb-step-${i}`).classList.toggle("active", i === n);
             const dot = document.getElementById(`dot-${i}`);
@@ -367,8 +386,8 @@ let _appId   = null;    // application row id after step 1
         } catch (ex) { alert("err", "Submit failed: " + ex.message); }
     };
 
-    // Boot
-    loadFee();
+    // Boot — re-enable loadFee() here when payments are turned back on
+    // (and make /api/platform-fees/resolve public for the signup path).
 })();
 </script>
 </body>

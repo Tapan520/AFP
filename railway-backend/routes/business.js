@@ -144,8 +144,14 @@ router.post("/register", async (req, res) => {
       userId = userRows[0].id;
     } catch (err) {
       if (err.code === "23505") {
+        // users has UNIQUE keys on BOTH mobile and email (uq_users_mobile,
+        // uq_users_email) — tell the applicant which one collided.
+        const dupMsg  = String(err.sqlMessage || err.message || "");
+        const isEmail = /uq_users_email|\bemail\b/i.test(dupMsg);
         return res.status(409).json({
-          error: "This mobile is already registered. Please log in and use the 'Register as Vet / Shop' link from the home screen instead.",
+          error: isEmail
+            ? "This email is already registered. Please use a different email, or log in and use the 'Register as Vet / Shop' link from the home screen."
+            : "This mobile is already registered. Please log in and use the 'Register as Vet / Shop' link from the home screen instead.",
         });
       }
       throw err;
