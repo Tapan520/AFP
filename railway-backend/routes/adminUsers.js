@@ -36,50 +36,6 @@ function roleGeoError(rule, city, nigam, zone) {
   return null;
 }
 
-async function repairUsersRoleConstraint() {
-  // Best-effort self-heal for older DBs where role CHECK excludes zone_admin.
-  const stmts = [
-    "ALTER TABLE users DROP CHECK chk_users_role",
-    "ALTER TABLE users DROP CONSTRAINT chk_users_role",
-    "ALTER TABLE users DROP CHECK users_role_check",
-    "ALTER TABLE users DROP CONSTRAINT users_role_check",
-    "ALTER TABLE users ADD CONSTRAINT chk_users_role CHECK (role IN ('citizen','ward_admin','zone_admin','nigam_admin','city_admin','super_admin'))",
-  ];
-  for (const s of stmts) {
-    try { await pool.query(s); } catch { }
-  }
-}
-
-async function insertAdminUser({
-  name, mobile, email, hash, address, role,
-  resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
-}) {
-  const { rows } = await pool.query(
-    `INSERT INTO users
-       (name, mobile, email, password_hash, address, role, city_id, nigam_id, zone_id, ward_id, is_active)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     RETURNING id`,
-    [
-      name.trim(),
-      mobile.trim(),
-      email?.trim() || null,
-      hash,
-      address?.trim() || null,
-      role,
-      resolvedCityId  ? +resolvedCityId  : null,
-      resolvedNigamId ? +resolvedNigamId : null,
-      resolvedZoneId  ? +resolvedZoneId  : null,
-      resolvedWardId  ? +resolvedWardId  : null,
-      is_active !== false,
-    ]
-  );
-
-  const { rows: [user] } = await pool.query(
-    `${USER_SELECT} WHERE u.id = $1`, [rows[0].id]
-  );
-  return user;
-}
-
 // All routes require a valid JWT from a staff account (ward_admin or above)
 router.use(authenticate, requireRole("ward_admin"));
 
@@ -287,28 +243,34 @@ router.post("/", async (req, res) => {
 
   try {
     const hash = await bcrypt.hash(password, 10);
-    const user = await insertAdminUser({
-      name, mobile, email, hash, address, role,
-      resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
-    });
+    const { rows } = await pool.query(
+      `INSERT INTO users
+         (name, mobile, email, password_hash, address, role, city_id, nigam_id, zone_id, ward_id, is_active)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       RETURNING id`,
+      [
+        name.trim(),
+        mobile.trim(),
+        email?.trim() || null,
+        hash,
+        address?.trim() || null,
+        role,
+        resolvedCityId  ? +resolvedCityId  : null,
+        resolvedNigamId ? +resolvedNigamId : null,
+        resolvedZoneId  ? +resolvedZoneId  : null,
+        resolvedWardId  ? +resolvedWardId  : null,
+        is_active !== false,
+      ]
+    );
+
+    const { rows: [user] } = await pool.query(
+      `${USER_SELECT} WHERE u.id = $1`, [rows[0].id]
+    );
     await logActivity(caller.id, "user.created", `Created ${user.role} '${user.name}' (id=${user.id}, mobile=${user.mobile})`, req);
     return res.status(201).json(user);
   } catch (err) {
     const emsg = String(err.message || "");
     if (/chk_users_role|users_role_check/i.test(emsg)) {
-      // One-time self-heal + retry for zone_admin create on legacy DB constraints.
-      if (role === "zone_admin") {
-        try {
-          await repairUsersRoleConstraint();
-          const hash = await bcrypt.hash(password, 10);
-          const user = await insertAdminUser({
-            name, mobile, email, hash, address, role,
-            resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
-          });
-          await logActivity(caller.id, "user.created", `Created ${user.role} '${user.name}' (id=${user.id}, mobile=${user.mobile})`, req);
-          return res.status(201).json(user);
-        } catch { }
-      }
       return res.status(400).json({
         error: "Database role constraint is outdated (zone_admin missing). Restart backend to run migrations, then retry.",
       });
@@ -456,39 +418,6 @@ router.put("/:id", async (req, res) => {
   } catch (err) {
     const emsg = String(err.message || "");
     if (/chk_users_role|users_role_check/i.test(emsg)) {
-      const finalRole = role ?? target.role;
-      if (finalRole === "zone_admin") {
-        try {
-          await repairUsersRoleConstraint();
-          const sets2   = [];
-          const params2 = [];
-          if (name     !== undefined) { params2.push(name.trim());           sets2.push(`name = $${params2.length}`); }
-          if (mobile   !== undefined) { params2.push(mobile.trim());         sets2.push(`mobile = $${params2.length}`); }
-          if (email    !== undefined) { params2.push(email?.trim() || null); sets2.push(`email = $${params2.length}`); }
-          if (address  !== undefined) { params2.push(address?.trim()||null); sets2.push(`address = $${params2.length}`); }
-          if (role     !== undefined) { params2.push(role);                  sets2.push(`role = $${params2.length}`); }
-          if (cityId   !== undefined) { params2.push(cityId  ? +cityId  : null); sets2.push(`city_id = $${params2.length}`); }
-          if (clearNigam)             { sets2.push(`nigam_id = NULL`); }
-          else if (nigamId !== undefined) { params2.push(nigamId ? +nigamId : null); sets2.push(`nigam_id = $${params2.length}`); }
-          if (clearZone)              { sets2.push(`zone_id = NULL`); }
-          else if (zoneId !== undefined) { params2.push(zoneId  ? +zoneId  : null); sets2.push(`zone_id = $${params2.length}`); }
-          if (clearWard)              { sets2.push(`ward_id = NULL`); }
-          else if (wardId !== undefined) { params2.push(wardId  ? +wardId  : null); sets2.push(`ward_id = $${params2.length}`); }
-          if (is_active!== undefined) { params2.push(is_active !== false);   sets2.push(`is_active = $${params2.length}`); }
-          if (password) {
-            const hash = await bcrypt.hash(password, 10);
-            params2.push(hash);
-            sets2.push(`password_hash = $${params2.length}`);
-          }
-          sets2.push(`updated_at = NOW()`);
-          params2.push(userId);
-          await pool.query(`UPDATE users SET ${sets2.join(", ")} WHERE id = $${params2.length}`, params2);
-
-          const { rows: [user] } = await pool.query(`${USER_SELECT} WHERE u.id = $1`, [userId]);
-          await logActivity(caller.id, "user.updated", `Updated user '${user.name}' (id=${userId})`, req);
-          return res.json(user);
-        } catch { }
-      }
       return res.status(400).json({
         error: "Database role constraint is outdated (zone_admin missing). Restart backend to run migrations, then retry.",
       });
@@ -597,51 +526,6 @@ router.post("/bulk-active", async (req, res) => {
   } catch (err) {
     console.error("POST /admin/users/bulk-active error:", err.message);
     return res.status(500).json({ error: "Bulk update failed." });
-  }
-});
-
-// GET /api/admin/users/debug/role-constraint
-// Temporary diagnostics endpoint for local validation.
-// Returns current users.role column type + CHECK constraints touching role.
-// Access: super_admin only (inherits router middleware).
-router.get("/debug/role-constraint", requireRole("super_admin"), async (_req, res) => {
-  try {
-    const columnSql = `
-      SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
-      FROM information_schema.COLUMNS
-      WHERE TABLE_SCHEMA = DATABASE()
-        AND TABLE_NAME = 'users'
-        AND COLUMN_NAME = 'role'`;
-
-    const checksSql = `
-      SELECT
-        tc.CONSTRAINT_NAME,
-        cc.CHECK_CLAUSE
-      FROM information_schema.TABLE_CONSTRAINTS tc
-      JOIN information_schema.CHECK_CONSTRAINTS cc
-        ON tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
-       AND tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
-      WHERE tc.CONSTRAINT_SCHEMA = DATABASE()
-        AND tc.TABLE_NAME = 'users'
-        AND tc.CONSTRAINT_TYPE = 'CHECK'
-        AND (LOWER(cc.CHECK_CLAUSE) LIKE '%role%' OR LOWER(tc.CONSTRAINT_NAME) LIKE '%role%')
-      ORDER BY tc.CONSTRAINT_NAME`;
-
-    const [colRes, chkRes] = await Promise.all([
-      pool.query(columnSql),
-      pool.query(checksSql),
-    ]);
-
-    const roleColumn = Array.isArray(colRes) ? (colRes[0] || []) : (colRes.rows || []);
-    const checks     = Array.isArray(chkRes) ? (chkRes[0] || []) : (chkRes.rows || []);
-
-    return res.json({
-      roleColumn,
-      checks,
-      expectedRoles: ["citizen", "ward_admin", "zone_admin", "nigam_admin", "city_admin", "super_admin"],
-    });
-  } catch (err) {
-    return res.status(500).json({ error: `Failed to read role constraint metadata: ${err.message}` });
   }
 });
 
