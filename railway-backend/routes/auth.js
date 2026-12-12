@@ -178,12 +178,25 @@ router.post("/register", async (req, res) => {
 
   try {
     const hash = await bcrypt.hash(password, 10);
+
+    // Zone is optional at sign-up. When the citizen picks a Ward but skips Zone,
+    // derive the zone from the ward so zone-scoped views (zone_admin reports,
+    // user lists, search) still include this citizen. Best-effort only: a failed
+    // lookup falls back to NULL, exactly as before, and never blocks registration.
+    let resolvedZoneId = zoneId || null;
+    if (!resolvedZoneId && wardId) {
+      try {
+        const { rows: [w] } = await pool.query("SELECT zone_id FROM wards WHERE id = $1", [wardId]);
+        if (w && w.zone_id) resolvedZoneId = w.zone_id;
+      } catch { /* leave zone_id NULL */ }
+    }
+
     const { rows } = await pool.query(
       `INSERT INTO users (name, mobile, email, password_hash, address, role, city_id, nigam_id, zone_id, ward_id)
        VALUES ($1,$2,$3,$4,$5,'citizen',$6,$7,$8,$9)
        RETURNING id`,
       [name, mobile, email || null, hash, address || null,
-       cityId || null, nigamId || null, zoneId || null, wardId || null]
+       cityId || null, nigamId || null, resolvedZoneId, wardId || null]
     );
     const { rows: [user] } = await pool.query(
       `${USER_SELECT} WHERE u.id = $1`, [rows[0].id]

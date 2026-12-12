@@ -571,8 +571,36 @@ async function runMigrations() {
 
   // MySQL-safe column adds (real information_schema check + ALTER).
   // On MySQL these must NOT use "IF NOT EXISTS" — see ensureColumn() docstring.
+  // Ensure users.role CHECK allows zone_admin on older DBs where chk_users_role
+  // was created before the zone_admin role existed.
+  try { await pool.query("ALTER TABLE users DROP CHECK chk_users_role"); } catch { }
+  try { await pool.query("ALTER TABLE users DROP CONSTRAINT chk_users_role"); } catch { }
+  try { await pool.query("ALTER TABLE users DROP CHECK users_role_check"); } catch { }
+  try { await pool.query("ALTER TABLE users DROP CONSTRAINT users_role_check"); } catch { }
+  try {
+    await pool.query(
+      "ALTER TABLE users ADD CONSTRAINT chk_users_role CHECK (role IN ('citizen','ward_admin','zone_admin','nigam_admin','city_admin','super_admin'))"
+    );
+  } catch (err) {
+    console.warn("Migration warning (users role CHECK):", err.message);
+  }
+
+  // Ensure users.role supports zone_admin on older deployments.
+  // Some early databases were created without this enum value, which causes
+  // "Failed to create user" when saving a Zone Admin.
+  try {
+    await pool.query(
+      `ALTER TABLE users MODIFY COLUMN role
+         ENUM('citizen','ward_admin','zone_admin','nigam_admin','city_admin','super_admin')
+         NOT NULL`
+    );
+  } catch (err) {
+    console.warn("Migration warning (users.role enum):", err.message);
+  }
+
   await ensureColumn("nigams", "fees_updated_at", "TIMESTAMP NULL");
   await ensureColumn("nigams", "fees_updated_by", "INT NULL");
+  await ensureColumn("nigams", "razorpay_account_id", "VARCHAR(64) NULL");
 
   // ── Phase 2: extend doctors/shops with licence lifecycle columns ────────
   // These MUST be added via ensureColumn() rather than raw ALTER TABLE

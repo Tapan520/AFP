@@ -18,6 +18,68 @@ const { logActivity } = require("./adminAuditLogs");
 
 const router = express.Router();
 
+// Location columns each admin role uses. Scope checks elsewhere (user list, billing, insights, search,
+// reports) filter on the admin's city_id / nigam_id / zone_id only when it is set - an admin saved without
+// it would silently see the next level up. So the column a role is scoped by is mandatory, and the
+// finer-grained columns (which do not apply to that role) are always stored empty.
+//   need*  : mandatory for the role        keep* : column is meaningful for the role
+const ROLE_GEO = {
+  city_admin:  { label: "City Admin",  needCity: true,                                keepNigam: false, keepZone: false, keepWard: false },
+  nigam_admin: { label: "Nigam Admin", needCity: true, needNigam: true,               keepNigam: true,  keepZone: false, keepWard: false },
+  zone_admin:  { label: "Zone Admin",  needCity: true, needNigam: true, needZone: true, keepNigam: true, keepZone: true, keepWard: false },
+};
+// Returns an error message when a required location is missing, else null.
+function roleGeoError(rule, city, nigam, zone) {
+  if (rule.needCity  && !city)  return `A ${rule.label} must be assigned to a city.`;
+  if (rule.needNigam && !nigam) return `A ${rule.label} must be assigned to a nigam.`;
+  if (rule.needZone  && !zone)  return `A ${rule.label} must be assigned to a zone.`;
+  return null;
+}
+
+async function repairUsersRoleConstraint() {
+  // Best-effort self-heal for older DBs where role CHECK excludes zone_admin.
+  const stmts = [
+    "ALTER TABLE users DROP CHECK chk_users_role",
+    "ALTER TABLE users DROP CONSTRAINT chk_users_role",
+    "ALTER TABLE users DROP CHECK users_role_check",
+    "ALTER TABLE users DROP CONSTRAINT users_role_check",
+    "ALTER TABLE users ADD CONSTRAINT chk_users_role CHECK (role IN ('citizen','ward_admin','zone_admin','nigam_admin','city_admin','super_admin'))",
+  ];
+  for (const s of stmts) {
+    try { await pool.query(s); } catch { }
+  }
+}
+
+async function insertAdminUser({
+  name, mobile, email, hash, address, role,
+  resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
+}) {
+  const { rows } = await pool.query(
+    `INSERT INTO users
+       (name, mobile, email, password_hash, address, role, city_id, nigam_id, zone_id, ward_id, is_active)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     RETURNING id`,
+    [
+      name.trim(),
+      mobile.trim(),
+      email?.trim() || null,
+      hash,
+      address?.trim() || null,
+      role,
+      resolvedCityId  ? +resolvedCityId  : null,
+      resolvedNigamId ? +resolvedNigamId : null,
+      resolvedZoneId  ? +resolvedZoneId  : null,
+      resolvedWardId  ? +resolvedWardId  : null,
+      is_active !== false,
+    ]
+  );
+
+  const { rows: [user] } = await pool.query(
+    `${USER_SELECT} WHERE u.id = $1`, [rows[0].id]
+  );
+  return user;
+}
+
 // All routes require a valid JWT from a staff account (ward_admin or above)
 router.use(authenticate, requireRole("ward_admin"));
 
@@ -199,43 +261,82 @@ router.post("/", async (req, res) => {
   // ?? Geo scope guard ??????????????????????????????????????
   // If caller is not super_admin, resolve geo from caller's own scope
   const resolvedCityId  = caller.role === "super_admin" ? (cityId  || null) : (caller.city_id  || cityId  || null);
-  const resolvedNigamId = caller.role === "super_admin" ? (nigamId || null) : (caller.nigam_id || nigamId || null);
-  const resolvedZoneId  = caller.role === "super_admin" ? (zoneId  || null) : (caller.zone_id  || zoneId  || null);
-  const resolvedWardId  = ["ward_admin","zone_admin"].includes(caller.role) ? (caller.ward_id || wardId || null) : (wardId || null);
+  let   resolvedNigamId = caller.role === "super_admin" ? (nigamId || null) : (caller.nigam_id || nigamId || null);
+  let   resolvedZoneId  = caller.role === "super_admin" ? (zoneId  || null) : (caller.zone_id  || zoneId  || null);
+  let   resolvedWardId  = ["ward_admin","zone_admin"].includes(caller.role) ? (caller.ward_id || wardId || null) : (wardId || null);
+
+  // City / Nigam / Zone Admins: the location they are scoped by is mandatory; finer levels never apply.
+  const geoRule = ROLE_GEO[role];
+  if (geoRule) {
+    const geoErr = roleGeoError(geoRule, resolvedCityId, resolvedNigamId, resolvedZoneId);
+    if (geoErr) return res.status(400).json({ error: geoErr });
+    if (!geoRule.keepNigam) resolvedNigamId = null;
+    if (!geoRule.keepZone)  resolvedZoneId  = null;
+    if (!geoRule.keepWard)  resolvedWardId  = null;
+  }
+
+  // For citizens only, if a ward was chosen but no zone, derive zone from ward so
+  // zone-scoped citizen reports remain complete. For ward_admin, zone stays optional
+  // and is not auto-filled.
+  if (role === "citizen" && !resolvedZoneId && resolvedWardId) {
+    try {
+      const { rows: [w] } = await pool.query("SELECT zone_id FROM wards WHERE id = $1", [+resolvedWardId]);
+      if (w && w.zone_id) resolvedZoneId = w.zone_id;
+    } catch { /* leave zone_id NULL */ }
+  }
 
   try {
     const hash = await bcrypt.hash(password, 10);
-    const { rows } = await pool.query(
-      `INSERT INTO users
-         (name, mobile, email, password_hash, address, role, city_id, nigam_id, zone_id, ward_id, is_active)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       RETURNING id`,
-      [
-        name.trim(),
-        mobile.trim(),
-        email?.trim() || null,
-        hash,
-        address?.trim() || null,
-        role,
-        resolvedCityId  ? +resolvedCityId  : null,
-        resolvedNigamId ? +resolvedNigamId : null,
-        resolvedZoneId  ? +resolvedZoneId  : null,
-        resolvedWardId  ? +resolvedWardId  : null,
-        is_active !== false,
-      ]
-    );
-
-    const { rows: [user] } = await pool.query(
-      `${USER_SELECT} WHERE u.id = $1`, [rows[0].id]
-    );
+    const user = await insertAdminUser({
+      name, mobile, email, hash, address, role,
+      resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
+    });
     await logActivity(caller.id, "user.created", `Created ${user.role} '${user.name}' (id=${user.id}, mobile=${user.mobile})`, req);
     return res.status(201).json(user);
   } catch (err) {
+    const emsg = String(err.message || "");
+    if (/chk_users_role|users_role_check/i.test(emsg)) {
+      // One-time self-heal + retry for zone_admin create on legacy DB constraints.
+      if (role === "zone_admin") {
+        try {
+          await repairUsersRoleConstraint();
+          const hash = await bcrypt.hash(password, 10);
+          const user = await insertAdminUser({
+            name, mobile, email, hash, address, role,
+            resolvedCityId, resolvedNigamId, resolvedZoneId, resolvedWardId, is_active,
+          });
+          await logActivity(caller.id, "user.created", `Created ${user.role} '${user.name}' (id=${user.id}, mobile=${user.mobile})`, req);
+          return res.status(201).json(user);
+        } catch { }
+      }
+      return res.status(400).json({
+        error: "Database role constraint is outdated (zone_admin missing). Restart backend to run migrations, then retry.",
+      });
+    }
     if (err.code === "23505") {
       return res.status(409).json({ error: "Mobile number already registered." });
     }
+    if (String(err.code) === "1062") {
+      const m = String(err.message || "").toLowerCase();
+      if (m.includes("mobile")) return res.status(409).json({ error: "Mobile number already registered." });
+      if (m.includes("email"))  return res.status(409).json({ error: "Email already registered." });
+      return res.status(409).json({ error: "Duplicate value. Please check mobile/email." });
+    }
+    if (String(err.code) === "1452") {
+      return res.status(400).json({ error: "Invalid city/nigam/zone/ward selection." });
+    }
+    // Older DBs may not yet include role='zone_admin' in enum/check.
+    // Return a clear 400 so admins know this is a schema issue, not bad input.
+    if (["1265", "1366", "3819", "23514"].includes(String(err.code))) {
+      const m = String(err.message || "").toLowerCase();
+      if (m.includes("role") || m.includes("check") || m.includes("enum")) {
+        return res.status(400).json({
+          error: "Role value rejected by database schema. Please run latest migrations and retry.",
+        });
+      }
+    }
     console.error("POST /admin/users error:", err.message);
-    return res.status(500).json({ error: "Failed to create user." });
+    return res.status(500).json({ error: `Failed to create user. ${err.message || ""}`.trim() });
   }
 });
 
@@ -253,7 +354,7 @@ router.put("/:id", async (req, res) => {
 
   // Fetch existing user to validate scope
   const { rows: existing } = await pool.query(
-    "SELECT id, role, city_id, nigam_id, ward_id FROM users WHERE id = $1",
+    "SELECT id, role, city_id, nigam_id, zone_id, ward_id FROM users WHERE id = $1",
     [userId]
   );
   if (!existing.length) {
@@ -280,6 +381,25 @@ router.put("/:id", async (req, res) => {
   if (mobile && !/^[6-9]\d{9}$/.test(mobile)) {
     return res.status(400).json({ error: "Invalid mobile number." });
   }
+
+  // City / Nigam / Zone Admin (new or existing): the location they are scoped by is mandatory and
+  // finer levels never apply. Enforced only when the request touches role/location, so unrelated
+  // updates (e.g. a password reset for a legacy admin that has no location yet) keep working.
+  const touchesScope = role !== undefined || cityId !== undefined || nigamId !== undefined
+                    || zoneId !== undefined || wardId !== undefined;
+  const geoRule = touchesScope ? ROLE_GEO[role ?? target.role] : undefined;
+  if (geoRule) {
+    const geoErr = roleGeoError(
+      geoRule,
+      cityId  !== undefined ? cityId  : target.city_id,
+      nigamId !== undefined ? nigamId : target.nigam_id,
+      zoneId  !== undefined ? zoneId  : target.zone_id,
+    );
+    if (geoErr) return res.status(400).json({ error: geoErr });
+  }
+  const clearNigam = !!geoRule && !geoRule.keepNigam;
+  const clearZone  = !!geoRule && !geoRule.keepZone;
+  const clearWard  = !!geoRule && !geoRule.keepWard;
   if (password) {
     const pwErr = validatePassword(password);
     if (pwErr) return res.status(400).json({ error: pwErr });
@@ -296,9 +416,20 @@ router.put("/:id", async (req, res) => {
     if (address  !== undefined) { params.push(address?.trim()||null); sets.push(`address = $${params.length}`); }
     if (role     !== undefined) { params.push(role);                  sets.push(`role = $${params.length}`); }
     if (cityId   !== undefined) { params.push(cityId  ? +cityId  : null); sets.push(`city_id = $${params.length}`); }
-    if (nigamId  !== undefined) { params.push(nigamId ? +nigamId : null); sets.push(`nigam_id = $${params.length}`); }
-    if (zoneId   !== undefined) { params.push(zoneId  ? +zoneId  : null); sets.push(`zone_id = $${params.length}`); }
-    if (wardId   !== undefined) { params.push(wardId  ? +wardId  : null); sets.push(`ward_id = $${params.length}`); }
+    if (clearNigam)             { sets.push(`nigam_id = NULL`); }                // level does not apply to this role
+    else if (nigamId !== undefined) { params.push(nigamId ? +nigamId : null); sets.push(`nigam_id = $${params.length}`); }
+    if (clearZone)              { sets.push(`zone_id = NULL`); }
+    else if (zoneId !== undefined) { params.push(zoneId  ? +zoneId  : null); sets.push(`zone_id = $${params.length}`); }
+    else if ((role ?? target.role) === "citizen" && wardId && !clearWard) {
+      // Citizens only: ward changed without a zone -> keep zone_id consistent.
+      // For ward_admin, zone remains optional and is not auto-filled.
+      try {
+        const { rows: [w] } = await pool.query("SELECT zone_id FROM wards WHERE id = $1", [+wardId]);
+        if (w && w.zone_id) { params.push(w.zone_id); sets.push(`zone_id = $${params.length}`); }
+      } catch { /* leave zone_id untouched */ }
+    }
+    if (clearWard)              { sets.push(`ward_id = NULL`); }
+    else if (wardId !== undefined) { params.push(wardId  ? +wardId  : null); sets.push(`ward_id = $${params.length}`); }
     if (is_active!== undefined) { params.push(is_active !== false);   sets.push(`is_active = $${params.length}`); }
     if (password)               {
       const hash = await bcrypt.hash(password, 10);
@@ -314,10 +445,8 @@ router.put("/:id", async (req, res) => {
     sets.push(`updated_at = NOW()`);
     params.push(userId);
 
-    await pool.query(
-      `UPDATE users SET ${sets.join(", ")} WHERE id = $${params.length}`,
-      params
-    );
+    const updateSql = `UPDATE users SET ${sets.join(", ")} WHERE id = $${params.length}`;
+    await pool.query(updateSql, params);
 
     const { rows: [user] } = await pool.query(
       `${USER_SELECT} WHERE u.id = $1`, [userId]
@@ -325,11 +454,67 @@ router.put("/:id", async (req, res) => {
     await logActivity(caller.id, "user.updated", `Updated user '${user.name}' (id=${userId})`, req);
     return res.json(user);
   } catch (err) {
+    const emsg = String(err.message || "");
+    if (/chk_users_role|users_role_check/i.test(emsg)) {
+      const finalRole = role ?? target.role;
+      if (finalRole === "zone_admin") {
+        try {
+          await repairUsersRoleConstraint();
+          const sets2   = [];
+          const params2 = [];
+          if (name     !== undefined) { params2.push(name.trim());           sets2.push(`name = $${params2.length}`); }
+          if (mobile   !== undefined) { params2.push(mobile.trim());         sets2.push(`mobile = $${params2.length}`); }
+          if (email    !== undefined) { params2.push(email?.trim() || null); sets2.push(`email = $${params2.length}`); }
+          if (address  !== undefined) { params2.push(address?.trim()||null); sets2.push(`address = $${params2.length}`); }
+          if (role     !== undefined) { params2.push(role);                  sets2.push(`role = $${params2.length}`); }
+          if (cityId   !== undefined) { params2.push(cityId  ? +cityId  : null); sets2.push(`city_id = $${params2.length}`); }
+          if (clearNigam)             { sets2.push(`nigam_id = NULL`); }
+          else if (nigamId !== undefined) { params2.push(nigamId ? +nigamId : null); sets2.push(`nigam_id = $${params2.length}`); }
+          if (clearZone)              { sets2.push(`zone_id = NULL`); }
+          else if (zoneId !== undefined) { params2.push(zoneId  ? +zoneId  : null); sets2.push(`zone_id = $${params2.length}`); }
+          if (clearWard)              { sets2.push(`ward_id = NULL`); }
+          else if (wardId !== undefined) { params2.push(wardId  ? +wardId  : null); sets2.push(`ward_id = $${params2.length}`); }
+          if (is_active!== undefined) { params2.push(is_active !== false);   sets2.push(`is_active = $${params2.length}`); }
+          if (password) {
+            const hash = await bcrypt.hash(password, 10);
+            params2.push(hash);
+            sets2.push(`password_hash = $${params2.length}`);
+          }
+          sets2.push(`updated_at = NOW()`);
+          params2.push(userId);
+          await pool.query(`UPDATE users SET ${sets2.join(", ")} WHERE id = $${params2.length}`, params2);
+
+          const { rows: [user] } = await pool.query(`${USER_SELECT} WHERE u.id = $1`, [userId]);
+          await logActivity(caller.id, "user.updated", `Updated user '${user.name}' (id=${userId})`, req);
+          return res.json(user);
+        } catch { }
+      }
+      return res.status(400).json({
+        error: "Database role constraint is outdated (zone_admin missing). Restart backend to run migrations, then retry.",
+      });
+    }
     if (err.code === "23505") {
       return res.status(409).json({ error: "Mobile number already in use." });
     }
+    if (String(err.code) === "1062") {
+      const m = String(err.message || "").toLowerCase();
+      if (m.includes("mobile")) return res.status(409).json({ error: "Mobile number already in use." });
+      if (m.includes("email"))  return res.status(409).json({ error: "Email already in use." });
+      return res.status(409).json({ error: "Duplicate value. Please check mobile/email." });
+    }
+    if (String(err.code) === "1452") {
+      return res.status(400).json({ error: "Invalid city/nigam/zone/ward selection." });
+    }
+    if (["1265", "1366", "3819", "23514"].includes(String(err.code))) {
+      const m = String(err.message || "").toLowerCase();
+      if (m.includes("role") || m.includes("check") || m.includes("enum")) {
+        return res.status(400).json({
+          error: "Role value rejected by database schema. Please run latest migrations and retry.",
+        });
+      }
+    }
     console.error("PUT /admin/users/:id error:", err.message);
-    return res.status(500).json({ error: "Failed to update user." });
+    return res.status(500).json({ error: `Failed to update user. ${err.message || ""}`.trim() });
   }
 });
 
@@ -412,6 +597,51 @@ router.post("/bulk-active", async (req, res) => {
   } catch (err) {
     console.error("POST /admin/users/bulk-active error:", err.message);
     return res.status(500).json({ error: "Bulk update failed." });
+  }
+});
+
+// GET /api/admin/users/debug/role-constraint
+// Temporary diagnostics endpoint for local validation.
+// Returns current users.role column type + CHECK constraints touching role.
+// Access: super_admin only (inherits router middleware).
+router.get("/debug/role-constraint", requireRole("super_admin"), async (_req, res) => {
+  try {
+    const columnSql = `
+      SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+      FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'users'
+        AND COLUMN_NAME = 'role'`;
+
+    const checksSql = `
+      SELECT
+        tc.CONSTRAINT_NAME,
+        cc.CHECK_CLAUSE
+      FROM information_schema.TABLE_CONSTRAINTS tc
+      JOIN information_schema.CHECK_CONSTRAINTS cc
+        ON tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+       AND tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+      WHERE tc.CONSTRAINT_SCHEMA = DATABASE()
+        AND tc.TABLE_NAME = 'users'
+        AND tc.CONSTRAINT_TYPE = 'CHECK'
+        AND (LOWER(cc.CHECK_CLAUSE) LIKE '%role%' OR LOWER(tc.CONSTRAINT_NAME) LIKE '%role%')
+      ORDER BY tc.CONSTRAINT_NAME`;
+
+    const [colRes, chkRes] = await Promise.all([
+      pool.query(columnSql),
+      pool.query(checksSql),
+    ]);
+
+    const roleColumn = Array.isArray(colRes) ? (colRes[0] || []) : (colRes.rows || []);
+    const checks     = Array.isArray(chkRes) ? (chkRes[0] || []) : (chkRes.rows || []);
+
+    return res.json({
+      roleColumn,
+      checks,
+      expectedRoles: ["citizen", "ward_admin", "zone_admin", "nigam_admin", "city_admin", "super_admin"],
+    });
+  } catch (err) {
+    return res.status(500).json({ error: `Failed to read role constraint metadata: ${err.message}` });
   }
 });
 

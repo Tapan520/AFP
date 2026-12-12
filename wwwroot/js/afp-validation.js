@@ -29,7 +29,7 @@ const Validate = (() => {
             { id: "reg-addr",  label: "Address",    rules: [RULES.required, RULES.minLen(5)] },
             { id: "reg-city",  label: "City",       rules: [RULES.required, RULES.select], type: "select" },
             { id: "reg-nigam", label: "Nigam",      rules: [RULES.required, RULES.select], type: "select" },
-            { id: "reg-zone",  label: "Zone",       rules: [(v) => { const el = document.getElementById("reg-zone-field"); if (el && el.style.display === "none") return true; return v !== "" || "Please select a zone."; }], type: "select" },
+            { id: "reg-zone",  label: "Zone",       rules: [() => true], type: "select" },   // optional - Ward can be chosen without it
             { id: "reg-ward",  label: "Ward",       rules: [(v) => { const el = document.getElementById("reg-ward-field"); if (el && el.style.display === "none") return true; return v !== "" || "Please select a ward."; }], type: "select" },
             { id: "reg-pw",    label: "Password",   rules: [RULES.required, RULES.password] },
         ],

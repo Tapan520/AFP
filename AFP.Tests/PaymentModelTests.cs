@@ -458,7 +458,11 @@ public class PaymentModelTests
         var result = (JsonResult)await model.OnPostCreateOrderAsync(
             new CreateOrderRequest { Purpose = "registration", NigamId = 42 });
 
-        Assert.Null(Get<object[]?>(result.Value!, "transfers"));
+        var transfers = Get<object[]?>(result.Value!, "transfers");
+        Assert.NotNull(transfers);
+        Assert.Single(transfers!);
+        Assert.Equal("acc_nigam_42", Get<string>(transfers[0], "account"));
+        Assert.Equal(20000, Get<int>(transfers[0], "amount"));
         Assert.Equal(0, Get<int>(result.Value!, "platformCut"));
     }
 
@@ -484,7 +488,11 @@ public class PaymentModelTests
         var result = (JsonResult)await model.OnPostCreateOrderAsync(
             new CreateOrderRequest { Purpose = "registration", NigamId = 42 });
 
-        Assert.Null(Get<object[]?>(result.Value!, "transfers"));
+        var transfers = Get<object[]?>(result.Value!, "transfers");
+        Assert.NotNull(transfers);
+        Assert.Single(transfers!);
+        Assert.Equal("acc_nigam_42", Get<string>(transfers[0], "account"));
+        Assert.Equal(20000, Get<int>(transfers[0], "amount"));
     }
 
     [Fact]

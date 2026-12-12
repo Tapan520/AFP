@@ -95,6 +95,7 @@ const tabs = [
     ...(canEditFees    ? [{ key: "fees",      label: "&#x1F4B0; Fees"        }] : []),
     ...(canManageUsers ? [{ key: "feedback",  label: "&#x2B50; Feedback"     }] : []),
     ...(isSA ? [{ key: "cities",    label: "Cities"       }] : []),
+    ...(isSA ? [{ key: "routing",   label: "\ud83d\udcb3 Routing" }] : []),
     ...(isSA ? [{ key: "listings",  label: "\ud83d\udccb Listings" }] : []),
     ...(isSA ? [{ key: "doctors",   label: "+ Doctors"    }] : []),
     ...(isSA ? [{ key: "shops",     label: "+ Shops"      }] : []),
@@ -246,6 +247,10 @@ async function renderAdminTab(tab) {
     } else if (tab === "cities") {
         if (user?.role !== "super_admin") { body.innerHTML = alertBoxHTML("warn", "Super admin access required."); return; }
         await renderGeoManager(body);
+
+    } else if (tab === "routing") {
+        if (user?.role !== "super_admin") { body.innerHTML = alertBoxHTML("warn", "Super admin access required."); return; }
+        await renderPaymentRoutingHealth(body);
 
     } else if (tab === "listings") {
         // Vet / shop application queue — super_admin only. The BusinessMgmt
@@ -966,6 +971,108 @@ async function renderGeoManager(container) {
     await renderGeoView(container);
 }
 
+// ?? Payment Routing Health (super_admin) ?????????????????????????????????????
+// Small readiness board for municipal payment routing:
+//   • Nigam linked account present?
+//   • Platform linked account configured?
+//   • Commission percent configured?
+// Helps ops verify whether pet registration/renewal payments will route
+// directly to Nigam accounts (with or without platform commission split).
+async function renderPaymentRoutingHealth(body) {
+    renderLoading(body);
+    try {
+        const [health, nigams] = await Promise.all([
+            AFP.GET("/api/payment?handler=RoutingHealth"),
+            AFP.GET("/api/geo/nigams/all"),
+        ]);
+
+        const commissionPct = Number(health.platformFeePct || 0);
+        const platformOk    = !!health.platformLinkedAccountConfigured;
+        const municipalOk   = !!health.municipalKeysConfigured;
+
+        const rows = (nigams || []).map(n => {
+            const linked = !!(n.razorpay_account_id && String(n.razorpay_account_id).trim());
+            const directReady = linked && municipalOk;
+            const splitReady  = directReady && platformOk && commissionPct > 0;
+            return { n, linked, directReady, splitReady };
+        });
+
+        const linkedCount = rows.filter(r => r.linked).length;
+        const directCount = rows.filter(r => r.directReady).length;
+        const splitCount  = rows.filter(r => r.splitReady).length;
+
+        body.innerHTML = `
+            <div style="font-size:17px;font-weight:700;margin-bottom:4px">&#x1F4B3; Payment Routing Health</div>
+            <div style="font-size:12px;color:var(--tx2);margin-bottom:13px">
+                Readiness check for direct Nigam credit via Razorpay Route.
+            </div>
+
+            <div class="sgrid" style="padding:0;margin-bottom:12px">
+                <div class="scard">
+                    <div class="scard-lbl">Nigams (total)</div>
+                    <div class="scard-val">${rows.length}</div>
+                </div>
+                <div class="scard">
+                    <div class="scard-lbl">Linked account set</div>
+                    <div class="scard-val">${linkedCount}</div>
+                </div>
+                <div class="scard">
+                    <div class="scard-lbl">Direct credit ready</div>
+                    <div class="scard-val" style="color:var(--ok)">${directCount}</div>
+                </div>
+                <div class="scard">
+                    <div class="scard-lbl">Split-ready</div>
+                    <div class="scard-val" style="color:var(--or)">${splitCount}</div>
+                </div>
+            </div>
+
+            <div class="card" style="margin-bottom:12px">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+                    ${badgeHTML(municipalOk ? "Municipal keys configured" : "Municipal keys missing", municipalOk ? "ok" : "rj")}
+                    ${badgeHTML(platformOk ? "Platform linked account configured" : "Platform linked account missing", platformOk ? "ok" : "wn")}
+                    ${badgeHTML(`Commission: ${commissionPct}%`, commissionPct > 0 ? "in" : "pn")}
+                </div>
+                <div style="font-size:11px;color:var(--tx3);margin-top:8px;line-height:1.55">
+                    Direct-credit works when a Nigam has a linked account and municipal Razorpay keys are configured.
+                    Commission split additionally needs platform linked account + commission percent &gt; 0.
+                </div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:8px">
+                ${rows.map(({ n, linked, directReady, splitReady }) => `
+                    <div class="card" style="margin:0">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+                            <div style="min-width:0;flex:1">
+                                <div style="font-weight:700;font-size:14px">${escHtml(n.name || "")}</div>
+                                <div style="font-size:11px;color:var(--tx3);margin-top:2px">
+                                    City ID: ${escHtml(String(n.city_id || "—"))}
+                                    ${n.razorpay_account_id ? ` &middot; <code style="font-size:11px">${escHtml(n.razorpay_account_id)}</code>` : ""}
+                                </div>
+                            </div>
+                            <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end">
+                                ${badgeHTML(linked ? "Linked" : "Not linked", linked ? "ok" : "rj")}
+                                ${badgeHTML(directReady ? "Direct ready" : "Direct not ready", directReady ? "ok" : "wn")}
+                                ${badgeHTML(splitReady ? "Split ready" : "Split not ready", splitReady ? "in" : "pn")}
+                            </div>
+                        </div>
+                    </div>`).join("")}
+            </div>
+
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-outline btn-small btn-w-auto" style="padding:9px 14px"
+                        onclick="adminSetTab('cities')">
+                    &#x1F3DB;&#xFE0F; Manage Nigams
+                </button>
+                <button class="btn btn-ghost btn-small btn-w-auto" style="padding:9px 14px"
+                        onclick="renderPaymentRoutingHealth(document.getElementById('admin-body'))">
+                    &#x1F504; Refresh
+                </button>
+            </div>`;
+    } catch (ex) {
+        body.innerHTML = alertBoxHTML("err", "Failed to load routing health: " + ex.message);
+    }
+}
+
 function geoBreadcrumb() {
     let html = `<div class="breadcrumb">
         <button class="${AdminState.geoView === "cities" ? "active" : ""}" onclick="geoGoCity()">Cities</button>`;
@@ -1032,6 +1139,12 @@ async function renderGeoView(container) {
                                     &#x1F4B3; Reg: &#x20B9;${n.registration_fee??200} &middot;
                                     Renew: &#x20B9;${n.renewal_fee??150} &middot;
                                     Transfer: &#x20B9;${n.transfer_fee??100}
+                                </div>
+                                <div style="font-size:11px;color:var(--tx2);margin-top:3px">
+                                    &#x1F517; Razorpay linked account:
+                                    ${n.razorpay_account_id
+                                        ? `<code style="font-size:11px">${escHtml(n.razorpay_account_id)}</code>`
+                                        : "<span style='color:var(--wn)'>Not set (falls back to single-account capture)</span>"}
                                 </div>
                             </div>
                             ${badgeHTML(n.is_active ? "Active" : "Inactive", n.is_active ? "ok" : "rj")}
@@ -1182,14 +1295,23 @@ function openGeoModal(action, id) {
             { id:"gf-reg-fee", label:"Registration fee (\u20B9) *",  ph:"200", val:"200" },
             { id:"gf-ren-fee", label:"Renewal fee (\u20B9) *",       ph:"150", val:"150" },
             { id:"gf-txn-fee", label:"Transfer fee (\u20B9) *",      ph:"100", val:"100" },
+            { id:"gf-rzp-acc", label:"Razorpay linked account id (optional)", ph:"acc_XXXXXXXXXXXXXX" },
         ];
         saveHandler = async () => {
             const n=document.getElementById("gf-name").value.trim(), rf=parseFloat(document.getElementById("gf-reg-fee").value), rnf=parseFloat(document.getElementById("gf-ren-fee").value), tf=parseFloat(document.getElementById("gf-txn-fee").value);
+            const rzpAcc = document.getElementById("gf-rzp-acc").value.trim();
             if (!n) throw new Error("Nigam name is required.");
             if (isNaN(rf)||rf<0) throw new Error("Enter a valid registration fee.");
             if (isNaN(rnf)||rnf<0) throw new Error("Enter a valid renewal fee.");
             if (isNaN(tf)||tf<0) throw new Error("Enter a valid transfer fee.");
-            await AFP.POST("/api/geo/nigams", { name:n, cityId:AdminState.selCity?.id, registration_fee:rf, renewal_fee:rnf, transfer_fee:tf });
+            await AFP.POST("/api/geo/nigams", {
+                name:n,
+                cityId:AdminState.selCity?.id,
+                registration_fee:rf,
+                renewal_fee:rnf,
+                transfer_fee:tf,
+                razorpay_account_id: rzpAcc || null,
+            });
             AFP.tst("Nigam added!"); closeGeoModal(); await renderGeoView();
         };
     } else if (action === "editNigam") {
@@ -1200,14 +1322,23 @@ function openGeoModal(action, id) {
             { id:"gf-reg-fee", label:"Registration fee (\u20B9) *",  ph:"200", val:n?.registration_fee??200 },
             { id:"gf-ren-fee", label:"Renewal fee (\u20B9) *",       ph:"150", val:n?.renewal_fee??150 },
             { id:"gf-txn-fee", label:"Transfer fee (\u20B9) *",      ph:"100", val:n?.transfer_fee??100 },
+            { id:"gf-rzp-acc", label:"Razorpay linked account id (optional)", ph:"acc_XXXXXXXXXXXXXX", val:n?.razorpay_account_id || "" },
         ];
         saveHandler = async () => {
             const nm=document.getElementById("gf-name").value.trim(), rf=parseFloat(document.getElementById("gf-reg-fee").value), rnf=parseFloat(document.getElementById("gf-ren-fee").value), tf=parseFloat(document.getElementById("gf-txn-fee").value);
+            const rzpAcc = document.getElementById("gf-rzp-acc").value.trim();
             if (!nm) throw new Error("Nigam name is required.");
             if (isNaN(rf)||rf<0) throw new Error("Enter a valid registration fee.");
             if (isNaN(rnf)||rnf<0) throw new Error("Enter a valid renewal fee.");
             if (isNaN(tf)||tf<0) throw new Error("Enter a valid transfer fee.");
-            await AFP.PUT(`/api/geo/nigams/${id}`, { name:nm, is_active:true, registration_fee:rf, renewal_fee:rnf, transfer_fee:tf });
+            await AFP.PUT(`/api/geo/nigams/${id}`, {
+                name:nm,
+                is_active:true,
+                registration_fee:rf,
+                renewal_fee:rnf,
+                transfer_fee:tf,
+                razorpay_account_id: rzpAcc || null,
+            });
             AFP.tst("Updated!"); closeGeoModal(); await renderGeoView();
         };
     } else if (action === "addZone") {

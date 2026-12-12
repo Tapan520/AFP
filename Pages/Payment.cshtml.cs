@@ -24,14 +24,15 @@ namespace AFP.Pages
     /// change until the AFP Razorpay merchant account is provisioned.
     ///
     /// Razorpay Route (multi-tenant split, added Phase 2):
-    ///   For municipal purposes, when
-    ///     • the Nigam has a linked account (razorpay_account_id), AND
-    ///     • Razorpay:Platform:LinkedAccountId is configured, AND
-    ///     • Payment:PlatformFeePct > 0
-    ///   the order is created with a transfers[] array that credits the
-    ///   Nigam's bank directly and routes a platform commission to AFP's
-    ///   linked account. When any of the above is missing we transparently
-    ///   fall back to a plain single-account order (previous behavior).
+    ///   For municipal purposes, when the Nigam has a linked account
+    ///   (razorpay_account_id), we create transfers[] so funds can go directly
+    ///   to the Nigam account:
+    ///     • default: 100% to Nigam
+    ///     • with commission: split between Nigam + AFP linked account when
+    ///       Razorpay:Platform:LinkedAccountId is configured AND
+    ///       Payment:PlatformFeePct > 0
+    ///   If Nigam linked account is missing, we transparently fall back to a
+    ///   plain single-account order (previous behavior).
     /// </summary>
     [IgnoreAntiforgeryToken]
     public class PaymentModel : PageModel
@@ -91,27 +92,30 @@ namespace AFP.Pages
 
             // ── Razorpay Route split (municipal purposes only) ─────────────
             // For a Nigam-bound payment we try to route funds directly:
-            //   • Nigam linked account   → amountPaise − platformCut
-            //   • Platform linked account → platformCut  (AFP commission)
-            // When any prerequisite is missing (no linked account for the
-            // Nigam, no platform linked account configured, or fee % is 0)
-            // we fall back to a single-account order — preserving existing
-            // behavior and keeping all current tests green.
+            //   • Nigam linked account   → full amount (default)
+            //   • Platform linked account → optional commission split
+            // If Nigam linked account is missing, we fall back to a single-
+            // account capture (legacy behavior).
             List<TransferSpec>? transfers = null;
             int platformCutPaise = 0;
             string? nigamLinkedAccountId = null;
             if (!IsPlatformPurpose(req.Purpose) && req.NigamId is > 0)
             {
                 nigamLinkedAccountId = await ResolveNigamLinkedAccountAsync(req.NigamId.Value);
-                var platformLinkedAccountId = _cfg["Razorpay:Platform:LinkedAccountId"];
-                decimal feePct = _cfg.GetValue<decimal>("Payment:PlatformFeePct", 0m);
-                if (!string.IsNullOrWhiteSpace(nigamLinkedAccountId)
-                    && !string.IsNullOrWhiteSpace(platformLinkedAccountId)
-                    && feePct > 0m)
+                if (!string.IsNullOrWhiteSpace(nigamLinkedAccountId))
                 {
-                    platformCutPaise = (int)Math.Round(amountPaise * feePct / 100m);
-                    if (platformCutPaise < 0) platformCutPaise = 0;
-                    if (platformCutPaise > amountPaise) platformCutPaise = amountPaise;
+                    var platformLinkedAccountId = _cfg["Razorpay:Platform:LinkedAccountId"];
+                    decimal feePct = _cfg.GetValue<decimal>("Payment:PlatformFeePct", 0m);
+
+                    // Optional commission split. If the platform account is
+                    // absent we still direct-credit 100% to the Nigam.
+                    if (!string.IsNullOrWhiteSpace(platformLinkedAccountId) && feePct > 0m)
+                    {
+                        platformCutPaise = (int)Math.Round(amountPaise * feePct / 100m);
+                        if (platformCutPaise < 0) platformCutPaise = 0;
+                        if (platformCutPaise > amountPaise) platformCutPaise = amountPaise;
+                    }
+
                     var nigamCutPaise = amountPaise - platformCutPaise;
                     transfers = new List<TransferSpec>
                     {
@@ -126,7 +130,7 @@ namespace AFP.Pages
                             },
                         },
                     };
-                    if (platformCutPaise > 0)
+                    if (platformCutPaise > 0 && !string.IsNullOrWhiteSpace(platformLinkedAccountId))
                     {
                         transfers.Add(new TransferSpec
                         {
@@ -442,6 +446,49 @@ namespace AFP.Pages
             {
                 _log.LogError(ex, "Verify failed");
                 return StatusCode(500, new { error = "Verification error." });
+            }
+        }
+
+        // GET /api/payment?handler=RoutingHealth[&nigamId=123]
+        // Non-secret readiness probe for admin UI.
+        public async Task<IActionResult> OnGetRoutingHealthAsync(int? nigamId)
+        {
+            try
+            {
+                bool municipalKeysConfigured =
+                    !string.IsNullOrWhiteSpace(_cfg["Razorpay:Municipal:KeyId"] ?? _cfg["Razorpay:KeyId"]) &&
+                    !string.IsNullOrWhiteSpace(_cfg["Razorpay:Municipal:KeySecret"] ?? _cfg["Razorpay:KeySecret"]);
+
+                bool platformLinkedAccountConfigured =
+                    !string.IsNullOrWhiteSpace(_cfg["Razorpay:Platform:LinkedAccountId"]);
+
+                decimal platformFeePct = _cfg.GetValue<decimal>("Payment:PlatformFeePct", 0m);
+
+                string? linked = null;
+                if (nigamId is > 0)
+                {
+                    linked = await ResolveNigamLinkedAccountAsync(nigamId.Value);
+                }
+
+                return new JsonResult(new
+                {
+                    municipalKeysConfigured,
+                    platformLinkedAccountConfigured,
+                    platformFeePct,
+                    nigamId,
+                    nigamLinkedAccountConfigured = !string.IsNullOrWhiteSpace(linked),
+                    canDirectCreditToNigam = !string.IsNullOrWhiteSpace(linked) && municipalKeysConfigured,
+                    canSplitWithPlatformCommission =
+                        !string.IsNullOrWhiteSpace(linked)
+                        && municipalKeysConfigured
+                        && platformLinkedAccountConfigured
+                        && platformFeePct > 0m,
+                });
+            }
+            catch (Exception ex)
+            {
+                _log.LogError(ex, "Routing health check failed");
+                return StatusCode(500, new { error = "Could not evaluate routing health." });
             }
         }
 

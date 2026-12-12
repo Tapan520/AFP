@@ -48,9 +48,22 @@ async function initRegister() {
     Validate.injectErrorContainers("register");
     Validate.attachLive("register");
 
-    // Zone and Ward fields are hidden until cascaded
+    // Zone and Ward fields are hidden until a Nigam is chosen.
+    // Zone is OPTIONAL: Ward can be picked straight from the Nigam's full ward list.
     if (zoneFld) zoneFld.style.display = "none";
     if (wardFld) wardFld.style.display = "none";
+
+    // Guards against out-of-order responses when the user changes a picker quickly.
+    let wardReq = 0;
+    async function loadWards(query) {
+        const mine = ++wardReq;
+        try {
+            const wards = await AFP.GET(`/api/geo/wards?${query}`);
+            if (mine !== wardReq) return;                 // a newer request superseded this one
+            populatePicker(wardEl, wards.map(w => ({ label: w.ward_number, value: w.id })), "Select ward...");
+            if (wardFld) wardFld.style.display = "";
+        } catch { }
+    }
 
     try {
         const cities = await AFP.GET("/api/geo/cities");
@@ -58,6 +71,7 @@ async function initRegister() {
     } catch { }
 
     cityEl.addEventListener("change", async function () {
+        wardReq++;                                        // drop any in-flight ward response
         populatePicker(nigamEl, [], "Select nigam...");
         populatePicker(zoneEl,  [], "Select zone...");
         populatePicker(wardEl,  [], "Select ward...");
@@ -75,23 +89,24 @@ async function initRegister() {
         populatePicker(wardEl, [], "Select ward...");
         if (zoneFld) zoneFld.style.display = "none";
         if (wardFld) wardFld.style.display = "none";
-        if (!this.value) return;
+        if (!this.value) { wardReq++; return; }
+        const nigamId = this.value;
+        // Wards for the whole nigam load immediately - zone is not a prerequisite.
+        // Zones load in parallel; if that call fails the user can still register.
+        loadWards(`nigamId=${nigamId}`);
         try {
-            const zones = await AFP.GET(`/api/geo/zones?nigamId=${this.value}`);
-            populatePicker(zoneEl, zones.map(z => ({ label: z.name, value: z.id })), "Select zone...");
-            if (zoneFld) zoneFld.style.display = "";
+            const zones = await AFP.GET(`/api/geo/zones?nigamId=${nigamId}`);
+            if (nigamEl.value !== nigamId) return;        // nigam changed while loading
+            populatePicker(zoneEl, zones.map(z => ({ label: z.name, value: z.id })), "Select zone (optional)...");
+            if (zoneFld && zones.length) zoneFld.style.display = "";   // nothing to show if the nigam has no zones
         } catch { }
     });
 
-    zoneEl.addEventListener("change", async function () {
+    // Choosing a zone narrows the ward list; clearing it restores the nigam-wide list.
+    zoneEl.addEventListener("change", function () {
         populatePicker(wardEl, [], "Select ward...");
-        if (wardFld) wardFld.style.display = "none";
-        if (!this.value) return;
-        try {
-            const wards = await AFP.GET(`/api/geo/wards?zoneId=${this.value}`);
-            populatePicker(wardEl, wards.map(w => ({ label: w.ward_number, value: w.id })), "Select ward...");
-            if (wardFld) wardFld.style.display = "";
-        } catch { }
+        if (this.value) loadWards(`zoneId=${this.value}`);
+        else if (nigamEl.value) loadWards(`nigamId=${nigamEl.value}`);
     });
 
     document.getElementById("reg-form").addEventListener("submit", async function (e) {

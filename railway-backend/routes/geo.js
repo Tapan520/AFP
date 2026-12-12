@@ -79,7 +79,7 @@ router.get("/nigams/:id(\\d+)", async (req, res) => {
   try {
     const { rows } = await pool.query(
       `SELECT id, name, city_id, registration_fee, renewal_fee, transfer_fee,
-              fees_updated_at, is_active
+              fees_updated_at, is_active, razorpay_account_id
          FROM nigams WHERE id = $1`,
       [req.params.id]
     );
@@ -169,6 +169,7 @@ router.get("/nigams/all", authenticate, requireRole("super_admin"), async (req, 
     const { rows } = await pool.query(
       `SELECT
          n.id, n.name, n.city_id, n.is_active,
+         n.razorpay_account_id,
          n.registration_fee, n.renewal_fee, n.transfer_fee,
          COUNT(DISTINCT z.id)::int AS zone_count,
          COUNT(DISTINCT w.id)::int AS ward_count
@@ -284,16 +285,18 @@ router.put("/cities/:id", authenticate, requireRole("super_admin"), async (req, 
 
 // POST /api/geo/nigams
 router.post("/nigams", authenticate, requireRole("super_admin"), async (req, res) => {
-  const { name, cityId, registration_fee, renewal_fee, transfer_fee } = req.body;
+  const { name, cityId, registration_fee, renewal_fee, transfer_fee, razorpay_account_id } = req.body;
   if (!name || !cityId) return res.status(400).json({ error: "name and cityId are required." });
+  const linkedAccount = razorpay_account_id ? String(razorpay_account_id).trim() : null;
   try {
     const { rows } = await pool.query(
-      `INSERT INTO nigams (name, city_id, registration_fee, renewal_fee, transfer_fee)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      `INSERT INTO nigams (name, city_id, registration_fee, renewal_fee, transfer_fee, razorpay_account_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
       [name.trim(), +cityId,
        registration_fee != null ? +registration_fee : 200,
        renewal_fee      != null ? +renewal_fee      : 150,
-       transfer_fee     != null ? +transfer_fee     : 100]
+       transfer_fee     != null ? +transfer_fee     : 100,
+       linkedAccount]
     );
     res.status(201).json(rows[0]);
   } catch (err) {
@@ -338,12 +341,13 @@ router.put("/nigams/:id(\\d+)", authenticate, async (req, res) => {
     return res.status(403).json({ error: "You cannot edit this nigam." });
   }
 
-  const { name, is_active, registration_fee, renewal_fee, transfer_fee } = req.body || {};
+  const { name, is_active, registration_fee, renewal_fee, transfer_fee, razorpay_account_id } = req.body || {};
+  const linkedAccount = razorpay_account_id == null ? null : String(razorpay_account_id).trim();
 
   // nigam_admin cannot change the nigam name or its active flag — only fees.
-  if (!isSuper && (name !== undefined || is_active !== undefined)) {
+  if (!isSuper && (name !== undefined || is_active !== undefined || razorpay_account_id !== undefined)) {
     return res.status(403).json({
-      error: "Nigam admins can only update fees, not the nigam name or active flag.",
+      error: "Nigam admins can only update fees, not the nigam name, active flag, or linked Razorpay account.",
     });
   }
 
@@ -386,15 +390,17 @@ router.put("/nigams/:id(\\d+)", authenticate, async (req, res) => {
          registration_fee = COALESCE($3, registration_fee),
          renewal_fee      = COALESCE($4, renewal_fee),
          transfer_fee     = COALESCE($5, transfer_fee),
-         fees_updated_at  = CASE WHEN $6 > 0 THEN NOW()  ELSE fees_updated_at END,
-         fees_updated_by  = CASE WHEN $6 > 0 THEN $7     ELSE fees_updated_by END
-       WHERE id = $8 RETURNING *`,
+         razorpay_account_id = COALESCE($6, razorpay_account_id),
+         fees_updated_at  = CASE WHEN $7 > 0 THEN NOW()  ELSE fees_updated_at END,
+         fees_updated_by  = CASE WHEN $7 > 0 THEN $8     ELSE fees_updated_by END
+       WHERE id = $9 RETURNING *`,
       [
         name?.trim() || null,
         is_active ?? null,
         rf.value,
         rn.value,
         tf.value,
+        linkedAccount,
         feeChanges.length,
         caller.id,
         nigamId,

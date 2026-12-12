@@ -297,8 +297,11 @@ const UserMgmt = (() => {
         if (_editUser?.nigam_id) {
             try { zones  = await AFP.GET(`/api/geo/zones?nigamId=${_editUser.nigam_id}`); } catch { }
         }
+        // Zone is optional: with a zone, show that zone's wards; otherwise all wards of the nigam
         if (_editUser?.zone_id) {
             try { wards  = await AFP.GET(`/api/geo/wards?zoneId=${_editUser.zone_id}`); } catch { }
+        } else if (_editUser?.nigam_id) {
+            try { wards  = await AFP.GET(`/api/geo/wards?nigamId=${_editUser.nigam_id}`); } catch { }
         }
 
         const roleOpts = roles.map(r => {
@@ -379,28 +382,31 @@ const UserMgmt = (() => {
                  style="${(_editUser?.role === "super_admin") ? "display:none" : ""}">
                 <div class="alert-box alert-info" style="margin-bottom:10px">
                     <span>&#x2139;&#xFE0F;</span>
-                    <p style="font-size:12px">Select city &rarr; nigam &rarr; zone &rarr; ward to assign the user&rsquo;s jurisdiction.</p>
+                    <p id="um-geo-hint" style="font-size:12px">Select city &rarr; nigam &rarr; ward to assign the user&rsquo;s jurisdiction. Zone is optional.</p>
                 </div>
                 <div class="field">
-                    <label class="field-label">City</label>
+                    <label class="field-label" id="um-city-label">City</label>
                     <select id="um-city" class="field-input" onchange="UserMgmt._onCityChange()">
                         <option value="">Select city&hellip;</option>
                         ${cityOpts}
                     </select>
+                    <div id="um-city-err" class="um-field-err"></div>
                 </div>
                 <div class="field" id="um-nigam-field" style="${nigams.length ? "" : "display:none"}">
-                    <label class="field-label">Nigam</label>
+                    <label class="field-label" id="um-nigam-label">Nigam</label>
                     <select id="um-nigam" class="field-input" onchange="UserMgmt._onNigamChange()">
                         <option value="">Select nigam&hellip;</option>
                         ${nigamOpts}
                     </select>
+                    <div id="um-nigam-err" class="um-field-err"></div>
                 </div>
                 <div class="field" id="um-zone-field" style="${zones.length ? "" : "display:none"}">
-                    <label class="field-label">Zone</label>
+                    <label class="field-label" id="um-zone-label">Zone <span style="color:var(--tx3);font-weight:400;text-transform:none">(optional)</span></label>
                     <select id="um-zone" class="field-input" onchange="UserMgmt._onZoneChange()">
-                        <option value="">Select zone&hellip;</option>
+                        <option value="">Select zone (optional)&hellip;</option>
                         ${zoneOpts}
                     </select>
+                    <div id="um-zone-err" class="um-field-err"></div>
                 </div>
                 <div class="field" id="um-ward-field" style="${wards.length ? "" : "display:none"}">
                     <label class="field-label">Ward</label>
@@ -437,6 +443,62 @@ const UserMgmt = (() => {
         };
 
         modal.style.display = "flex";
+        _applyRoleGeo();
+    }
+
+    // Which location fields each role uses, and which are mandatory. City / Nigam / Zone Admins are scoped
+    // by that location (an admin saved without it would see the next level up), so it must be set, and the
+    // finer levels do not apply to them. Citizens and Ward Admins: Zone is optional, Ward is selectable.
+    function _roleGeo(role) {
+        switch (role) {
+            case "city_admin":  return { nigam: false, zone: false, ward: false, req: ["city"] };
+            case "nigam_admin": return { nigam: true,  zone: false, ward: false, req: ["city", "nigam"] };
+            case "zone_admin":  return { nigam: true,  zone: true,  ward: false, req: ["city", "nigam", "zone"] };
+            default:            return { nigam: true,  zone: true,  ward: true,  req: [] };
+        }
+    }
+    function _curGeo()  { return _roleGeo(document.getElementById("um-role")?.value); }
+    function _zonePH()  { return _curGeo().req.includes("zone") ? "Select zone\u2026" : "Select zone (optional)\u2026"; }
+    function _show(id, on) { const f = document.getElementById(id); if (f) f.style.display = on ? "" : "none"; }
+
+    // Adjust the City / Nigam / Zone / Ward fields (labels, visibility) for the selected role
+    async function _applyRoleGeo() {
+        const $ = id => document.getElementById(id);
+        const g = _curGeo();
+        const optional = `<span style="color:var(--tx3);font-weight:400;text-transform:none">(optional)</span>`;
+        const lbl = (id, text, required, canBeOptional) => {
+            const el = $(id);
+            if (el) el.innerHTML = required ? `${text} *` : (canBeOptional ? `${text} ${optional}` : text);
+        };
+        lbl("um-city-label",  "City",  g.req.includes("city"));
+        lbl("um-nigam-label", "Nigam", g.req.includes("nigam"));
+        lbl("um-zone-label",  "Zone",  g.req.includes("zone"), true);
+        if ($("um-zone")?.options[0]) $("um-zone").options[0].textContent = _zonePH();
+        const hint = $("um-geo-hint");
+        if (hint) hint.innerHTML =
+            g.req.includes("zone")  ? "Select city &rarr; nigam &rarr; zone to assign the Zone Admin&rsquo;s jurisdiction." :
+            g.req.includes("nigam") ? "Select city &rarr; nigam to assign the Nigam Admin&rsquo;s jurisdiction." :
+            g.req.includes("city")  ? "Select the city to assign the City Admin&rsquo;s jurisdiction." :
+                                      "Select city &rarr; nigam &rarr; ward to assign the user&rsquo;s jurisdiction. Zone is optional.";
+        ["um-city", "um-nigam", "um-zone"].forEach(_fc);
+
+        const cityId  = $("um-city")?.value;
+        const nigamId = $("um-nigam")?.value;
+        const zoneId  = $("um-zone")?.value;
+
+        // Nigam
+        if (!g.nigam) _show("um-nigam-field", false);
+        else if ($("um-nigam") && $("um-nigam").options.length > 1) _show("um-nigam-field", true);
+        else if (cityId) await _loadNigams(cityId);
+        // Zone
+        if (!g.zone) _show("um-zone-field", false);
+        else if ($("um-zone") && $("um-zone").options.length > 1) _show("um-zone-field", true);
+        else if (nigamId) await _loadZones(nigamId);
+        // Ward
+        if (!g.ward) { _wardReq++; _show("um-ward-field", false); }
+        else if ($("um-ward") && $("um-ward").options.length > 1) _show("um-ward-field", true);
+        else if (zoneId)  _loadWards(`zoneId=${zoneId}`);
+        else if (nigamId) _loadWards(`nigamId=${nigamId}`);
     }
 
     // Role change ? show/hide geo section
@@ -444,65 +506,85 @@ const UserMgmt = (() => {
         const role   = document.getElementById("um-role")?.value;
         const geoDiv = document.getElementById("um-geo-fields");
         if (geoDiv) geoDiv.style.display = role === "super_admin" ? "none" : "";
+        _applyRoleGeo();
+    }
+
+    // Guards against out-of-order responses when pickers are changed quickly
+    let _wardReq = 0;
+    async function _loadWards(query) {
+        const mine    = ++_wardReq;
+        const wardSel = document.getElementById("um-ward");
+        populatePicker(wardSel, [], "Select ward\u2026");     // always drop stale options
+        _show("um-ward-field", false);
+        if (!_curGeo().ward) return;                           // this role has no ward
+        try {
+            const wards = await AFP.GET(`/api/geo/wards?${query}`);
+            if (mine !== _wardReq) return;                     // superseded by a newer selection
+            if (wards.length) {
+                populatePicker(wardSel, wards.map(w => ({ label: w.ward_number, value: w.id })), "Select ward\u2026");
+                if (_curGeo().ward) _show("um-ward-field", true);
+            }
+        } catch { }
+    }
+
+    async function _loadNigams(cityId) {
+        try {
+            const nigams = await AFP.GET(`/api/geo/nigams?cityId=${cityId}`);
+            if (document.getElementById("um-city")?.value !== cityId) return;     // city changed meanwhile
+            if (nigams.length) {
+                populatePicker(document.getElementById("um-nigam"), nigams.map(n => ({ label: n.name, value: n.id })), "Select nigam\u2026");
+                if (_curGeo().nigam) _show("um-nigam-field", true);
+            }
+        } catch { }
+    }
+
+    async function _loadZones(nigamId) {
+        try {
+            const zones = await AFP.GET(`/api/geo/zones?nigamId=${nigamId}`);
+            if (document.getElementById("um-nigam")?.value !== nigamId) return;   // nigam changed meanwhile
+            if (zones.length) {
+                populatePicker(document.getElementById("um-zone"), zones.map(z => ({ label: z.name, value: z.id })), _zonePH());
+                if (_curGeo().zone) _show("um-zone-field", true);
+            }
+        } catch { }
     }
 
     // City change ? cascade nigam
     async function _onCityChange() {
-        const cityId     = document.getElementById("um-city")?.value;
-        const nigamField = document.getElementById("um-nigam-field");
-        const nigamSel   = document.getElementById("um-nigam");
-        const wardField  = document.getElementById("um-ward-field");
-        const wardSel    = document.getElementById("um-ward");
-        populatePicker(nigamSel, [], "Select nigam&hellip;");
-        populatePicker(wardSel,  [], "Select ward&hellip;");
-        if (nigamField) nigamField.style.display = "none";
-        if (wardField)  wardField.style.display  = "none";
+        _wardReq++;                                      // drop any in-flight ward response
+        const cityId = document.getElementById("um-city")?.value;
+        populatePicker(document.getElementById("um-nigam"), [], "Select nigam\u2026");
+        populatePicker(document.getElementById("um-zone"),  [], _zonePH());
+        populatePicker(document.getElementById("um-ward"),  [], "Select ward\u2026");
+        _show("um-nigam-field", false); _show("um-zone-field", false); _show("um-ward-field", false);
+        _fc("um-city");
         if (!cityId) return;
-        try {
-            const nigams = await AFP.GET(`/api/geo/nigams?cityId=${cityId}`);
-            if (nigams.length) {
-                populatePicker(nigamSel, nigams.map(n => ({ label: n.name, value: n.id })), "Select nigam\u2026");
-                if (nigamField) nigamField.style.display = "";
-            }
-        } catch { }
+        if (_curGeo().nigam) await _loadNigams(cityId);
     }
 
-    // Nigam change -> cascade zone
+    // Nigam change -> wards of the whole nigam load right away; zones load as a (maybe optional) filter
     async function _onNigamChange() {
-        const nigamId   = document.getElementById("um-nigam")?.value;
-        const zoneField = document.getElementById("um-zone-field");
-        const zoneSel   = document.getElementById("um-zone");
-        const wardField = document.getElementById("um-ward-field");
-        const wardSel   = document.getElementById("um-ward");
-        populatePicker(zoneSel, [], "Select zone…");
-        populatePicker(wardSel, [], "Select ward…");
-        if (zoneField) zoneField.style.display = "none";
-        if (wardField) wardField.style.display  = "none";
-        if (!nigamId) return;
-        try {
-            const zones = await AFP.GET(`/api/geo/zones?nigamId=${nigamId}`);
-            if (zones.length) {
-                populatePicker(zoneSel, zones.map(z => ({ label: z.name, value: z.id })), "Select zone…");
-                if (zoneField) zoneField.style.display = "";
-            }
-        } catch { }
+        const nigamId = document.getElementById("um-nigam")?.value;
+        populatePicker(document.getElementById("um-zone"), [], _zonePH());
+        _show("um-zone-field", false);
+        _fc("um-nigam");
+        if (!nigamId) {                                  // nigam cleared: nothing to list
+            _wardReq++;
+            populatePicker(document.getElementById("um-ward"), [], "Select ward\u2026");
+            _show("um-ward-field", false);
+            return;
+        }
+        _loadWards(`nigamId=${nigamId}`);
+        if (_curGeo().zone) await _loadZones(nigamId);
     }
 
-    // Zone change -> cascade ward
-    async function _onZoneChange() {
-        const zoneId    = document.getElementById("um-zone")?.value;
-        const wardField = document.getElementById("um-ward-field");
-        const wardSel   = document.getElementById("um-ward");
-        populatePicker(wardSel, [], "Select ward…");
-        if (wardField) wardField.style.display = "none";
-        if (!zoneId) return;
-        try {
-            const wards = await AFP.GET(`/api/geo/wards?zoneId=${zoneId}`);
-            if (wards.length) {
-                populatePicker(wardSel, wards.map(w => ({ label: w.ward_number, value: w.id })), "Select ward…");
-                if (wardField) wardField.style.display = "";
-            }
-        } catch { }
+    // Zone change -> narrow wards to the zone; clearing it restores the nigam-wide list
+    function _onZoneChange() {
+        const zoneId  = document.getElementById("um-zone")?.value;
+        const nigamId = document.getElementById("um-nigam")?.value;
+        _fc("um-zone");
+        if (zoneId)       _loadWards(`zoneId=${zoneId}`);
+        else if (nigamId) _loadWards(`nigamId=${nigamId}`);
     }
 
     // ?? Field-level error helper ??????????????????????????????????????????????
@@ -534,7 +616,7 @@ const UserMgmt = (() => {
         const isActive = document.getElementById("um-active-box")?.classList.contains("checked") ?? true;
 
         // Clear previous errors
-        ["um-name","um-mobile","um-role","um-password"].forEach(_fc);
+        ["um-name","um-mobile","um-role","um-password","um-city","um-nigam","um-zone"].forEach(_fc);
 
         // Validate
         let hasErr = false;
@@ -543,6 +625,17 @@ const UserMgmt = (() => {
         if (!role)                                    hasErr = _fe("um-role",     "Please select a role.")          || hasErr;
         if (!_editUser && !password)                  hasErr = _fe("um-password", "Password required for new users.") || hasErr;
         if (password && password.length < 6)          hasErr = _fe("um-password", "Password must be at least 6 characters.") || hasErr;
+        // City / Nigam / Zone Admin: the location the admin is scoped by is mandatory
+        const g = _roleGeo(role);
+        const roleLabel = ROLE_CFG[role]?.label || role;
+        const picked = { city: cityId, nigam: nigamId, zone: zoneId };
+        for (const k of g.req) {
+            if (picked[k]) continue;
+            hasErr = true;
+            const f = document.getElementById(`um-${k}-field`);
+            if (k === "city" || (f && f.style.display !== "none")) _fe(`um-${k}`, `Please select a ${k} for the ${roleLabel}.`);
+            else errEl.innerHTML = alertBoxHTML("err", `No ${k}s are available for this selection - a ${roleLabel} must be assigned to a ${k}.`);
+        }
         if (hasErr) return;
 
         btn.classList.add("loading"); btn.disabled = true;
@@ -550,9 +643,10 @@ const UserMgmt = (() => {
             const payload = {
                 name, mobile, email, address, role, is_active: isActive,
                 ...(cityId  ? { cityId:  +cityId  } : {}),
-                ...(nigamId ? { nigamId: +nigamId } : {}),
-                ...(zoneId  ? { zoneId:  +zoneId  } : {}),
-                ...(wardId  ? { wardId:  +wardId  } : {}),
+                // Levels that do not apply to the role are sent as null so stale values are cleared on edit
+                ...(g.nigam ? (nigamId ? { nigamId: +nigamId } : {}) : { nigamId: null }),
+                ...(g.zone  ? (zoneId  ? { zoneId:  +zoneId  } : {}) : { zoneId:  null }),
+                ...(g.ward  ? (wardId  ? { wardId:  +wardId  } : {}) : { wardId:  null }),
                 ...(password ? { password } : {}),
             };
             if (_editUser) {
