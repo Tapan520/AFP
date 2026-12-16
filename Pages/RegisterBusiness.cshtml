@@ -173,16 +173,20 @@
             </div>
         </div>
 
-        <!-- STEP 3: Payment (temporarily disabled — mirrors pet-registration flow) -->
+        <!-- STEP 3: Payment (enabled when configured fee > 0) -->
         <div class="rb-step" id="rb-step-3">
             <div class="rb-card">
                 <div style="font-weight:700;font-size:15px;margin-bottom:6px">3. Payment</div>
-                <div class="rb-alert info" style="display:block">
-                    🚫 Payment is temporarily disabled. Your application will be submitted directly for Super Admin review - no registration fee is charged right now.
+                <div id="rb-pay-msg" class="rb-alert info" style="display:block">
+                    Loading fee…
+                </div>
+                <div id="rb-pay-amount" style="font-size:14px;font-weight:700;margin-bottom:8px;display:none">
+                    Amount payable: ₹<span id="rb-fee-pay">0</span>
                 </div>
                 <div class="rb-btns">
                     <button class="btn btn-outline" onclick="gotoStep(2)">← Back</button>
-                    <button class="btn btn-primary" onclick="skipPayment()">Submit application →</button>
+                    <button id="rb-pay-btn" class="btn btn-primary" onclick="payNow()" style="display:none">Pay &amp; submit →</button>
+                    <button id="rb-free-btn" class="btn btn-primary" onclick="skipPayment()" style="display:none">Submit application →</button>
                 </div>
             </div>
         </div>
@@ -228,18 +232,53 @@ let _fee     = null;    // ₹ registration fee
 let _appId   = null;    // application row id after step 1
 
     // ── Fetch current platform fee for the selected type ────────────────
-    // Payment is temporarily disabled, but we still fetch the fee so it can
-    // be re-enabled later by re-adding the fee bar + payNow() step 3 handler.
+    // Rule: fee > 0 => payment required. fee <= 0 => free apply.
     async function loadFee() {
         const feeType = _type === "doctor" ? "doctor_registration" : "shop_registration";
         try {
-            const r = await AFP.GET(`/api/platform-fees/resolve?feeType=${feeType}`);
-            _fee = r.amount;
+            const r = await fetch(`/api/platform-fees/resolve?feeType=${encodeURIComponent(feeType)}`)
+                .then(x => x.json());
+            _fee = Number(r.amount || 0);
         } catch { _fee = _type === "doctor" ? 500 : 300; }
-        const feeEl    = document.getElementById("rb-fee");
+        const feeBar   = document.getElementById("rb-fee-bar");
+        const feeTxt   = document.getElementById("rb-fee-text");
         const feePayEl = document.getElementById("rb-fee-pay");
-        if (feeEl)    feeEl.textContent    = _fee;
+        if (feeTxt) {
+            feeTxt.innerHTML = _fee > 0
+                ? `₹${_fee.toLocaleString("en-IN")}`
+                : "Enabled as free apply";
+        }
+        if (feeBar) {
+            if (_fee > 0) {
+                feeBar.style.background = "#E8F7EE";
+                feeBar.style.borderColor = "#34D399";
+                feeBar.style.color = "#065F46";
+            } else {
+                feeBar.style.background = "#FEF3C7";
+                feeBar.style.borderColor = "#FBBF24";
+                feeBar.style.color = "#92400E";
+            }
+        }
         if (feePayEl) feePayEl.textContent = _fee;
+        updatePaymentStepUI();
+    }
+
+    function updatePaymentStepUI() {
+        const payMsg    = document.getElementById("rb-pay-msg");
+        const payAmt    = document.getElementById("rb-pay-amount");
+        const payBtn    = document.getElementById("rb-pay-btn");
+        const freeBtn   = document.getElementById("rb-free-btn");
+        if (_fee > 0) {
+            if (payMsg) payMsg.textContent = "Payment is required to submit this application.";
+            if (payAmt) payAmt.style.display = "";
+            if (payBtn) payBtn.style.display = "";
+            if (freeBtn) freeBtn.style.display = "none";
+        } else {
+            if (payMsg) payMsg.textContent = "Registration fee is disabled (₹0). Submit directly for review.";
+            if (payAmt) payAmt.style.display = "none";
+            if (payBtn) payBtn.style.display = "none";
+            if (freeBtn) freeBtn.style.display = "";
+        }
     }
 
     // ── UI helpers ───────────────────────────────────────────────────────
@@ -270,8 +309,7 @@ let _appId   = null;    // application row id after step 1
             lbl.textContent = "Shop / business name *";
             nameInput.placeholder = "e.g. Happy Tails Pet Store";
         }
-        // loadFee() intentionally not called: registration fee is disabled and
-        // /api/platform-fees/resolve requires login (401 for new visitors).
+        loadFee();
     };
 
     // Back button (top bar): step 1 and the "done" step go back to home;
@@ -344,17 +382,103 @@ let _appId   = null;    // application row id after step 1
         } catch (ex) { alert("err", "Save failed: " + ex.message); }
     };
 
-    // ── Step 2 → upload doc, then skip payment (temporarily disabled) ───
+    // ── Step 2 → upload doc, then payment step ───
     window.uploadDoc = async function () {
         const file = document.getElementById("f-doc").files[0];
         if (!file) return alert("err", "Please choose a file to upload.");
         if (file.size > 10 * 1024 * 1024) return alert("err", "File too large (max 10 MB).");
         try {
             await AFP.uploadFile(`/api/business/${_appId}/upload-doc`, file, "doc");
-            // Payment step is disabled — go straight to the payment screen so
-            // the applicant sees the "no fee" notice, then submits.
             gotoStep(3);
         } catch (ex) { alert("err", "Upload failed: " + ex.message); }
+    };
+
+    async function createOrder() {
+        const purpose = _type === "doctor" ? "doctor_registration" : "shop_registration";
+        const payload = {
+            purpose,
+            petName: document.getElementById("f-name")?.value?.trim() || _type,
+        };
+        const res = await fetch("/api/payment?handler=CreateOrder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Could not initiate payment.");
+        return data;
+    }
+
+    async function verifyPayment(rzpResponse) {
+        const purpose = _type === "doctor" ? "doctor_registration" : "shop_registration";
+        const res = await fetch("/api/payment?handler=Verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                orderId: rzpResponse.razorpay_order_id,
+                paymentId: rzpResponse.razorpay_payment_id,
+                signature: rzpResponse.razorpay_signature,
+                purpose,
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.verified) throw new Error(data.error || "Payment verification failed.");
+        return data;
+    }
+
+    function openRazorpay(orderData) {
+        if (orderData.testMode || orderData.keyId === "rzp_test_mode") {
+            return Promise.resolve({
+                razorpay_order_id: orderData.orderId,
+                razorpay_payment_id: `test_pay_${Date.now()}`,
+                razorpay_signature: "test_signature",
+            });
+        }
+        return new Promise((resolve, reject) => {
+            if (!window.Razorpay) return reject(new Error("Payment gateway not available."));
+            const options = {
+                key: orderData.keyId,
+                amount: orderData.amount,
+                currency: orderData.currency,
+                name: "All For Pets",
+                description: _type === "doctor" ? "Doctor registration" : "Shop registration",
+                order_id: orderData.orderId,
+                prefill: {
+                    name: document.getElementById("f-name")?.value || "",
+                    email: document.getElementById("f-email")?.value || "",
+                    contact: document.getElementById("f-mobile")?.value || "",
+                },
+                theme: { color: "#E8670A" },
+                modal: { ondismiss: () => reject(new Error("Payment cancelled by user.")) },
+                handler: (response) => resolve(response),
+            };
+            new window.Razorpay(options).open();
+        });
+    }
+
+    window.payNow = async function () {
+        const btn = document.getElementById("rb-pay-btn");
+        if (btn) { btn.disabled = true; btn.classList.add("loading"); }
+        try {
+            const orderData = await createOrder();
+            const rzpResp   = await openRazorpay(orderData);
+            await verifyPayment(rzpResp);
+            await AFP.POST(`/api/business/${_appId}/mark-paid`, {
+                payment_id: rzpResp.razorpay_payment_id,
+                order_id:   rzpResp.razorpay_order_id,
+            });
+            if (!_alreadyAuthed) {
+                ["afp_token", "afp_refresh", "afp_user"].forEach(k => {
+                    try { localStorage.removeItem(k);   } catch { }
+                    try { sessionStorage.removeItem(k); } catch { }
+                });
+            }
+            gotoStep(4);
+        } catch (ex) {
+            alert("err", ex.message || "Payment failed.");
+        } finally {
+            if (btn) { btn.disabled = false; btn.classList.remove("loading"); }
+        }
     };
 
     // ── Step 3 → skip payment (mirrors pet-registration "no payment" flow) ─
@@ -386,8 +510,8 @@ let _appId   = null;    // application row id after step 1
         } catch (ex) { alert("err", "Submit failed: " + ex.message); }
     };
 
-    // Boot — re-enable loadFee() here when payments are turned back on
-    // (and make /api/platform-fees/resolve public for the signup path).
+    // Boot
+    loadFee();
 })();
 </script>
 </body>

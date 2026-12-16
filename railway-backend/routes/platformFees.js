@@ -80,9 +80,9 @@ router.get("/", authenticate, async (_req, res) => {
 });
 
 // ── GET /api/platform-fees/resolve?feeType=doctor_registration ──────────────
-// Small helper used by both the .NET payment proxy and the citizen UI so they
-// can look up a single fee without unpacking the full array.
-router.get("/resolve", authenticate, async (req, res) => {
+// Public read helper used by the business signup page (unauthenticated) and
+// by the .NET payment proxy. Returns a safe, non-sensitive fee amount only.
+router.get("/resolve", async (req, res) => {
   const t = String(req.query.feeType || "").toLowerCase();
   if (!FEE_TYPES.includes(t)) {
     return res.status(400).json({ error: `Unknown feeType '${t}'.` });
