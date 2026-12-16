@@ -60,9 +60,17 @@ app.UseStaticFiles(new StaticFileOptions
 app.Use(async (ctx, next) =>
 {
     var path = ctx.Request.Path.Value ?? "";
+    // Keep /api/payment on .NET (Razor Page: Pages/Payment.cshtml @ "/api/payment").
+    // Everything else under /api/* is proxied to Node.
+    var isDotNetPaymentApi = path.StartsWith("/api/payment", StringComparison.OrdinalIgnoreCase);
     if (path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
     {
+        if (isDotNetPaymentApi)
+        {
+            await next();
+            return;
+        }
         var httpFactory = ctx.RequestServices.GetRequiredService<IHttpClientFactory>();
         await ProxyToBackend(ctx, httpFactory);
         return;
