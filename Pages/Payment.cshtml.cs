@@ -230,6 +230,15 @@ namespace AFP.Pages
                     nigamLinkedAccountId,
                 });
             }
+            catch (InvalidOperationException ex)
+            {
+                _log.LogError(ex, "CreateOrder config error for purpose={Purpose}", req.Purpose);
+                var scope = IsPlatformPurpose(req.Purpose) ? "platform" : "municipal";
+                return StatusCode(500, new
+                {
+                    error = $"Payment configuration is missing for {scope} payments. Please contact admin."
+                });
+            }
             catch (Exception ex)
             {
                 _log.LogError(ex, "CreateOrder failed");
@@ -462,6 +471,10 @@ namespace AFP.Pages
                 bool platformLinkedAccountConfigured =
                     !string.IsNullOrWhiteSpace(_cfg["Razorpay:Platform:LinkedAccountId"]);
 
+                bool platformKeysConfigured =
+                    !string.IsNullOrWhiteSpace(_cfg["Razorpay:Platform:KeyId"] ?? _cfg["Razorpay:KeyId"]) &&
+                    !string.IsNullOrWhiteSpace(_cfg["Razorpay:Platform:KeySecret"] ?? _cfg["Razorpay:KeySecret"]);
+
                 decimal platformFeePct = _cfg.GetValue<decimal>("Payment:PlatformFeePct", 0m);
 
                 string? linked = null;
@@ -473,10 +486,12 @@ namespace AFP.Pages
                 return new JsonResult(new
                 {
                     municipalKeysConfigured,
+                    platformKeysConfigured,
                     platformLinkedAccountConfigured,
                     platformFeePct,
                     nigamId,
                     nigamLinkedAccountConfigured = !string.IsNullOrWhiteSpace(linked),
+                    canCreatePlatformOrders = platformKeysConfigured,
                     canDirectCreditToNigam = !string.IsNullOrWhiteSpace(linked) && municipalKeysConfigured,
                     canSplitWithPlatformCommission =
                         !string.IsNullOrWhiteSpace(linked)
