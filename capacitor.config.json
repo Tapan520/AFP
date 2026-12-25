@@ -4,6 +4,7 @@
   "webDir":    "wwwroot",
   "bundledWebRuntime": false,
   "server": {
+    "errorPath": "offline.html",
     "url":            "https://afp.up.railway.app",
     "cleartext":      false,
     "androidScheme":  "https",
